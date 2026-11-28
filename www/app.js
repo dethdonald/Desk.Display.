@@ -414,13 +414,99 @@ function buildDda(W, H, frames) {           // frames: [{jpg: Uint8Array, delay}
   });
   return new Blob([out], { type: "application/octet-stream" });
 }
+// Small GIF decoder (all frames, with transparency and disposal), so animated GIFs work in every
+// browser — ImageDecoder isn't everywhere and can report a single frame for GIFs.
+function decodeGif(buf) {
+  const b = new Uint8Array(buf); let p = 0;
+  const u16 = () => { const v = b[p] | b[p + 1] << 8; p += 2; return v; };
+  if (String.fromCharCode(...b.slice(0, 3)) !== "GIF") throw new Error("not a GIF");
+  p = 6;
+  const W = u16(), H = u16(), f = b[p++]; p += 2;
+  let gct = null;
+  if (f & 0x80) { const n = 3 << ((f & 7) + 1); gct = b.slice(p, p + n); p += n; }
+  const canvas = new Uint8ClampedArray(W * H * 4);
+  const frames = [];
+  let delay = 100, trans = -1, disposal = 0;
+  const subBlocks = () => { const out = []; let len; while ((len = b[p++])) { out.push(b.subarray(p, p + len)); p += len; } return out; };
+  while (p < b.length) {
+    const t = b[p++];
+    if (t === 0x3B) break;
+    if (t === 0x21) {
+      const label = b[p++];
+      if (label === 0xF9) { p++; const fl = b[p++]; disposal = (fl >> 2) & 7; delay = u16() * 10; trans = fl & 1 ? b[p] : -1; p++; p++; }
+      else subBlocks();
+      continue;
+    }
+    if (t !== 0x2C) break;
+    const fx = u16(), fy = u16(), fw = u16(), fh = u16(), ff = b[p++];
+    let ct = gct;
+    if (ff & 0x80) { const n = 3 << ((ff & 7) + 1); ct = b.slice(p, p + n); p += n; }
+    const minCode = b[p++];
+    const data = subBlocks();
+    let total = 0; data.forEach(d => total += d.length);
+    const lzw = new Uint8Array(total); let o = 0; data.forEach(d => { lzw.set(d, o); o += d.length; });
+    // LZW
+    const npix = fw * fh, px = new Uint8Array(npix);
+    const clear = 1 << minCode, eoi = clear + 1;
+    let size = minCode + 1, mask = (1 << size) - 1, next = eoi + 1, prev = -1;
+    const prefix = new Int16Array(4096), suffix = new Uint8Array(4096), stack = new Uint8Array(4097);
+    for (let i = 0; i < clear; i++) suffix[i] = i;
+    let bits = 0, acc = 0, bp = 0, op = 0, first = 0;
+    while (op < npix) {
+      while (bits < size && bp < lzw.length) { acc |= lzw[bp++] << bits; bits += 8; }
+      if (bits < size) break;
+      let code = acc & mask; acc >>= size; bits -= size;
+      if (code === clear) { size = minCode + 1; mask = (1 << size) - 1; next = eoi + 1; prev = -1; continue; }
+      if (code === eoi) break;
+      let sp = 0, cur = code;
+      if (prev === -1) { px[op++] = suffix[code]; prev = code; first = code; continue; }
+      if (code >= next) { stack[sp++] = first; cur = prev; }
+      while (cur >= clear) { stack[sp++] = suffix[cur]; cur = prefix[cur]; }
+      first = suffix[cur]; stack[sp++] = first;
+      while (sp && op < npix) px[op++] = stack[--sp];
+      if (next < 4096) { prefix[next] = prev; suffix[next] = first; next++; if (next > mask && size < 12) { size++; mask = (1 << size) - 1; } }
+      prev = code;
+    }
+    // interlaced rows
+    let rows = [...Array(fh).keys()];
+    if (ff & 0x40) { rows = []; for (const [s, st] of [[0, 8], [4, 8], [2, 4], [1, 2]]) for (let y = s; y < fh; y += st) rows.push(y); }
+    const before = disposal === 3 ? canvas.slice() : null;
+    for (let r = 0; r < fh; r++) {
+      const y = fy + rows[r]; if (y >= H) continue;
+      for (let x = 0; x < fw; x++) {
+        const ci = px[r * fw + x]; if (ci === trans || fx + x >= W || !ct) continue;
+        const d = (y * W + fx + x) * 4;
+        canvas[d] = ct[ci * 3]; canvas[d + 1] = ct[ci * 3 + 1]; canvas[d + 2] = ct[ci * 3 + 2]; canvas[d + 3] = 255;
+      }
+    }
+    frames.push({ data: new ImageData(canvas.slice(), W, H), delay: delay >= 20 ? delay : 100 });
+    if (disposal === 2) for (let y = fy; y < Math.min(H, fy + fh); y++) canvas.fill(0, (y * W + fx) * 4, (y * W + Math.min(W, fx + fw)) * 4);
+    else if (disposal === 3 && before) canvas.set(before);
+    delay = 100; trans = -1; disposal = 0;
+  }
+  if (!frames.length) throw new Error("no frames in that GIF");
+  return { W, H, frames };
+}
 async function convertMedia(file, o, progress) {
   const mkCanvas = (W, H) => { const c = document.createElement("canvas"); c.width = W; c.height = H; return c; };
   const frames = [];
   let W, H;
   const isVideo = file.type.startsWith("video/") || /\.(mp4|webm|mov|m4v|mkv)$/i.test(file.name);
-  const animated = /gif|webp|png|apng/i.test(file.type) && "ImageDecoder" in window;
-  if (isVideo) {
+  const isGif = /gif/i.test(file.type) || /\.gif$/i.test(file.name);
+  const animated = !isGif && /webp|png|apng/i.test(file.type) && "ImageDecoder" in window;
+  if (isGif) {
+    const g = decodeGif(await file.arrayBuffer());
+    const n = Math.min(g.frames.length, 1500);
+    [W, H] = ddaDims(g.W, g.H, o.size, o.fit);
+    const src = mkCanvas(g.W, g.H), sctx = src.getContext("2d");
+    const c = mkCanvas(W, H), ctx = c.getContext("2d");
+    for (let i = 0; i < n; i++) {
+      sctx.putImageData(g.frames[i].data, 0, 0);
+      drawFit(ctx, src, g.W, g.H, W, H, o.fit);
+      frames.push({ jpg: await encodeJpeg(c, o.q), delay: g.frames[i].delay });
+      progress(`Converting GIF: frame ${i + 1} of ${n}`, (i + 1) / n);
+    }
+  } else if (isVideo) {
     const v = h("video", { muted: true, playsInline: true, preload: "auto" });
     v.src = URL.createObjectURL(file);
     await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error("This browser can't play that video. Try an MP4 (H.264) file.")); });
@@ -438,6 +524,7 @@ async function convertMedia(file, o, progress) {
   } else if (animated) {
     const dec = new ImageDecoder({ data: await file.arrayBuffer(), type: file.type });
     await dec.tracks.ready;
+    await dec.completed.catch(() => { });            // frameCount is only final once everything is parsed
     const n = Math.min(dec.tracks.selectedTrack.frameCount || 1, 1500);
     for (let i = 0; i < n; i++) {
       const { image } = await dec.decode({ frameIndex: i });

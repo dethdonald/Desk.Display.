@@ -85,7 +85,7 @@ static bool readHeader(fs::File &f, DdaHeader &h, std::vector<FrameIdx> *idx) {
   uint8_t b[12];
   if (f.read(b, 12) != 12 || memcmp(b, "DDA1", 4) != 0) return false;
   h.w = b[4] | b[5] << 8; h.h = b[6] | b[7] << 8; h.n = b[8] | b[9] << 8; h.flags = b[10] | b[11] << 8;
-  if (!h.w || !h.h || h.w > 480 || h.h > 480 || !h.n) return false;
+  if (!h.w || !h.h || h.w > 480 || h.h > 480 || !h.n || (h.w & 15)) return false;
   if (idx) {
     idx->resize(h.n);
     if (f.read((uint8_t *)idx->data(), h.n * sizeof(FrameIdx)) != h.n * sizeof(FrameIdx)) return false;
@@ -233,6 +233,16 @@ static void task(void *) {
     }
     uint16_t *back = s_buf[s_front ^ 1];
     if (s_jpeg->openRAM(jbuf, fr.size, jpegNoDraw)) {
+      // The decoder writes whole 16x16 blocks straight into our buffer, so a frame that is
+      // larger than the file header says (or not a multiple of 16 wide) would overrun it.
+      int jw = s_jpeg->getWidth(), jh = s_jpeg->getHeight();
+      if (jw != hdr.w || jh > hdr.h || (jw & 15)) {
+        s_jpeg->close();
+        Lk l; s_err = "Frame " + String(frame) + " has the wrong size (" + String(jw) + "x" + String(jh) + ") - upload the file again";
+        frame = (frame + 1) % hdr.n;
+        vTaskDelay(pdMS_TO_TICKS(200));
+        continue;
+      }
       s_jpeg->setPixelType(RGB565_LITTLE_ENDIAN);
       s_jpeg->setFramebuffer(back);
       ok = s_jpeg->decode(0, 0, 0) == 1;
@@ -251,7 +261,7 @@ static void task(void *) {
 static void ensureTask() {
   if (s_task) return;
   if (!s_mtx) s_mtx = xSemaphoreCreateMutex();
-  xTaskCreatePinnedToCore(task, "media", 8192, nullptr, 1, &s_task, tskNO_AFFINITY);
+  xTaskCreatePinnedToCore(task, "media", 16384, nullptr, 1, &s_task, tskNO_AFFINITY);   // SD + JPEG need room
 }
 
 void mediaPlay(lv_obj_t *img, const String &file, int, int) {
