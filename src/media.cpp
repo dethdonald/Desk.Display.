@@ -161,12 +161,67 @@ static uint32_t s_nextAt = 0;
 static uint16_t s_curDelay = 100;
 static JPEGDEC *s_jpeg = nullptr;
 
-static void freeBuffers() {
-  for (auto &b : s_buf) { if (b) heap_caps_free(b); b = nullptr; }
-  s_bw = s_bh = 0;
+// Frame buffers carry a guard band before and after the pixels. If anything ever writes past a
+// buffer, it shows up here (logged once) instead of corrupting the heap and crashing later.
+static const size_t GUARD = 1024;
+static uint8_t *s_raw[2] = {nullptr, nullptr};
+static size_t s_pixBytes = 0;
+static bool s_guardReported = false;
+
+static bool guardOk(int i, const char *when) {
+  if (!s_raw[i]) return true;
+  const uint8_t *a = s_raw[i], *b = s_raw[i] + GUARD + s_pixBytes;
+  for (size_t k = 0; k < GUARD; k++) {
+    if (a[k] != 0xA5 || b[k] != 0x5A) {
+      if (!s_guardReported) {
+        s_guardReported = true;
+        LOGI("media: buffer %d guard damaged %s at %s+%u (%ux%u) - please report this", i, when,
+             a[k] != 0xA5 ? "before" : "after", (unsigned)k, s_bw, s_bh);
+      }
+      return false;
+    }
+  }
+  return true;
 }
 
-static int jpegNoDraw(JPEGDRAW *) { return 1; }     // output goes straight into the framebuffer
+static void freeBuffers() {
+  for (int i = 0; i < 2; i++) {
+    if (s_raw[i] && guardOk(i, "on free")) heap_caps_free(s_raw[i]);   // a damaged block is leaked, not freed
+    s_raw[i] = nullptr; s_buf[i] = nullptr;
+  }
+  s_bw = s_bh = 0; s_pixBytes = 0;
+}
+
+static bool allocBuffers(uint16_t w, uint16_t h) {
+  freeBuffers();
+  s_pixBytes = (size_t)w * h * 2;
+  for (int i = 0; i < 2; i++) {
+    s_raw[i] = (uint8_t *)heap_caps_malloc(s_pixBytes + 2 * GUARD, MALLOC_CAP_SPIRAM);
+    if (!s_raw[i]) { freeBuffers(); return false; }
+    memset(s_raw[i], 0xA5, GUARD);
+    memset(s_raw[i] + GUARD, 0, s_pixBytes);
+    memset(s_raw[i] + GUARD + s_pixBytes, 0x5A, GUARD);
+    s_buf[i] = (uint16_t *)(s_raw[i] + GUARD);
+  }
+  s_bw = w; s_bh = h;
+  return true;
+}
+
+// Decoder output: copy each block into the frame, clipped to the frame (never writes outside it).
+static uint16_t *s_dst = nullptr;
+static int jpegDraw(JPEGDRAW *d) {
+  if (!s_dst) return 0;
+  int w = d->iWidthUsed > 0 ? d->iWidthUsed : d->iWidth;
+  for (int r = 0; r < d->iHeight; r++) {
+    int y = d->y + r;
+    if (y < 0 || y >= s_bh) continue;
+    int x0 = d->x, n = w;
+    if (x0 < 0 || x0 >= s_bw) continue;
+    if (x0 + n > s_bw) n = s_bw - x0;
+    memcpy(s_dst + (size_t)y * s_bw + x0, d->pPixels + (size_t)r * d->iWidth, (size_t)n * 2);
+  }
+  return 1;
+}
 
 static void task(void *) {
   fs::File f;
@@ -191,7 +246,7 @@ static void task(void *) {
       loadedGen = gen;
       frame = 0;
       idx.clear();
-      if (file.isEmpty()) { freeBuffers(); s_backReady = false; continue; }
+      if (file.isEmpty()) { s_backReady = false; continue; }   // keep the buffers for next time
       String err;
       if (!s_fs) err = "Insert a microSD card";
       else {
@@ -203,12 +258,7 @@ static void task(void *) {
         else s_fileOpen = true;
       }
       if (err.isEmpty() && (hdr.w != s_bw || hdr.h != s_bh || !s_buf[0])) {
-        freeBuffers();
-        size_t bytes = (size_t)hdr.w * (hdr.h + 16) * 2;   // +16 rows: the decoder writes whole 16-px blocks
-        s_buf[0] = (uint16_t *)heap_caps_calloc(1, bytes, MALLOC_CAP_SPIRAM);
-        s_buf[1] = (uint16_t *)heap_caps_calloc(1, bytes, MALLOC_CAP_SPIRAM);
-        if (!s_buf[0] || !s_buf[1]) { freeBuffers(); err = "Not enough memory"; }
-        else { s_bw = hdr.w; s_bh = hdr.h; }
+        if (!allocBuffers(hdr.w, hdr.h)) err = "Not enough memory";
       }
       if (err.length()) { Lk l; s_err = err; if (f) f.close(); s_fileOpen = false; continue; }
       { Lk l; s_err = ""; }
@@ -231,8 +281,9 @@ static void task(void *) {
       if (!mem) mem = heap_caps_malloc(sizeof(JPEGDEC), MALLOC_CAP_SPIRAM);
       s_jpeg = new (mem) JPEGDEC();
     }
-    uint16_t *back = s_buf[s_front ^ 1];
-    if (s_jpeg->openRAM(jbuf, fr.size, jpegNoDraw)) {
+    int backIdx = s_front ^ 1;
+    uint16_t *back = s_buf[backIdx];
+    if (s_jpeg->openRAM(jbuf, fr.size, jpegDraw)) {
       // The decoder writes whole 16x16 blocks straight into our buffer, so a frame that is
       // larger than the file header says (or not a multiple of 16 wide) would overrun it.
       int jw = s_jpeg->getWidth(), jh = s_jpeg->getHeight();
@@ -244,9 +295,11 @@ static void task(void *) {
         continue;
       }
       s_jpeg->setPixelType(RGB565_LITTLE_ENDIAN);
-      s_jpeg->setFramebuffer(back);
+      s_dst = back;
       ok = s_jpeg->decode(0, 0, 0) == 1;
+      s_dst = nullptr;
       s_jpeg->close();
+      if (!guardOk(backIdx, "after decode")) ok = false;
     } else ok = false;
     if (gen != s_reqGen) continue;                       // changed while decoding: drop it
     if (ok) {
